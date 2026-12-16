@@ -5,8 +5,7 @@ param(
     [int]$DebounceSeconds = 3,
     [int]$SafetyNetMinutes = 30,
     [int]$MaxAgeDays = 2,
-    [switch]$AllDays,
-    [int]$MinAgeSecondsBeforeStandalone = 120
+    [switch]$AllDays
 )
 
 $ErrorActionPreference = "Stop"
@@ -29,8 +28,7 @@ $ps1 = Join-Path $InstallDir "Watch-PrintTemp.ps1"
 $argList = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ps1`" " +
            "-TargetFolder `"$TargetFolder`" -InstallDir `"$InstallDir`" " +
            "-DebounceSeconds $DebounceSeconds -SafetyNetMinutes $SafetyNetMinutes " +
-           "-MaxAgeDays $MaxAgeDays $(if ($AllDays) { '-AllDays' }) " +
-           "-MinAgeSecondsBeforeStandalone $MinAgeSecondsBeforeStandalone"
+           "-MaxAgeDays $MaxAgeDays $(if ($AllDays) { '-AllDays' })"
 
 $action    = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $argList
 $trigger   = New-ScheduledTaskTrigger -AtStartup
@@ -41,7 +39,7 @@ $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGo
 
 Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal `
-    -Settings $settings -Description "Watches '$TargetFolder' and removes single-page PDFs that duplicate a page already present in a combined PDF." | Out-Null
+    -Settings $settings -Description "Watches '$TargetFolder' and removes PDFs whose pages are all inside a larger combined PDF." | Out-Null
 
 Start-ScheduledTask -TaskName $taskName
 

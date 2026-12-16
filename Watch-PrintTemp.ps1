@@ -4,8 +4,7 @@
     [int]$DebounceSeconds = 3,
     [int]$SafetyNetMinutes = 30,
     [int]$MaxAgeDays = 2,
-    [switch]$AllDays,
-    [int]$MinAgeSecondsBeforeStandalone = 120
+    [switch]$AllDays
 )
 
 $libDir    = Join-Path $InstallDir "libs"
@@ -53,8 +52,7 @@ try {
 
         try {
             $n = Invoke-PrintTempCleanup -TargetFolder $TargetFolder -LibDir $libDir -QuarantineDir $quarantineDir -StateFile $stateFile `
-                -LogFile $logFile -MaxAgeDays $MaxAgeDays -AllDays:$AllDays `
-                -MinAgeSecondsBeforeStandalone $MinAgeSecondsBeforeStandalone
+                -LogFile $logFile -MaxAgeDays $MaxAgeDays -AllDays:$AllDays
             if ($n -gt 0) { Write-CleanupLog -LogFile $logFile -Message "Pass complete, removed $n duplicate(s)." }
         } catch {
             Write-CleanupLog -LogFile $logFile -Message "ERROR during cleanup pass: $($_.Exception.Message)"

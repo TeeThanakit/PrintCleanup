@@ -1,14 +1,14 @@
 # Print Temp Cleanup
 
 Watches a folder where a printing tool saves duplicate PDFs (one combined
-file plus one file per page) and automatically removes the single-page
-duplicates, keeping only the combined file. A print job of n pages makes
-n + 1 files; after cleanup, only the combined file is left.
+file plus one file per bill) and automatically removes the per-bill
+duplicates, keeping only the combined file. A bill can have any number of
+pages. A print job of n bills makes n + 1 files; after cleanup, only the
+combined file is left.
 
-Matching is done by comparing actual page text, not filenames or sizes, so
-it only ever removes a single-page file when its content exactly matches a
-page already inside a combined PDF. A genuine standalone single-page print
-is left alone. A page with no text (for example, an image-only scan) can't be
+Matching is done by comparing actual page text, not filenames or sizes. A PDF
+is removed only when **all** its pages are inside another PDF that has **more
+pages**. Any other PDF is left alone. A page with no text (for example, an image-only scan) can't be
 compared, so it is always kept. Removed files are moved to
 `C:\ProgramData\PrintCleanup\Removed\<date>\`, never deleted permanently.
 To get a file back, copy it from there.
@@ -25,6 +25,13 @@ To get a file back, copy it from there.
 | `libs\*.dll` | Bundled PDF-reading library ([PdfPig](https://github.com/UglyToad/PdfPig), Apache-2.0) and its dependencies. Just files, nothing to install. |
 
 ## Install (one-time, per PC)
+
+If you downloaded the folder or received it as an archive, Windows can block the
+PDF library. Run this first in the `PrintCleanup` folder:
+
+```powershell
+Get-ChildItem -Recurse -File | Unblock-File
+```
 
 Copy this whole `PrintCleanup` folder to the machine, open PowerShell **as
 Administrator**, then:
@@ -48,7 +55,7 @@ You only re-run `Install.ps1` if you want to change a setting below, and
 
 ```powershell
 .\Install.ps1 -TargetFolder "C:\Program Files\网店管家云端版\Temp" `
-              -DebounceSeconds 3 -SafetyNetMinutes 30 -MinAgeSecondsBeforeStandalone 120
+              -DebounceSeconds 3 -SafetyNetMinutes 30
 ```
 
 | Parameter | Default | Meaning |
@@ -59,7 +66,6 @@ You only re-run `Install.ps1` if you want to change a setting below, and
 | `-SafetyNetMinutes` | `30` | If no file activity happens for this many minutes, run a pass anyway, as a fallback in case a filesystem event was missed. |
 | `-AllDays` | off | By default only today's files are checked (keeps things fast and bounded). Pass this switch to instead check a rolling window of `-MaxAgeDays` days. |
 | `-MaxAgeDays` | `2` | Only used when `-AllDays` is passed. |
-| `-MinAgeSecondsBeforeStandalone` | `120` | A single-page file with no match yet isn't immediately assumed to be a standalone page, because its combined PDF might not be written yet. Once it is at least this old, the next pass marks it "keep, not a duplicate" and it is not checked again that day. See [Save order](#save-order). |
 
 ## How a cleanup is triggered
 
@@ -72,23 +78,15 @@ A 20-page job is cleaned about 4 seconds after its last file is saved.
 
 ## Save order
 
-The tool can only remove a single-page file after it has seen the combined PDF
-that contains the same page. So the order in which the printing app saves the
-files matters:
+The order in which the printing app saves the files does not matter, as long
+as they are saved on the same day. Each pass compares all of today's files again,
+using saved results, so a combined PDF that arrives late still matches.
 
-| Order | What the app does | Result |
-|---|---|---|
-| A | All files at once: single-page files, then the combined PDF | Works. |
-| B | Combined PDF first, single-page files later (any gap) | Works. |
-| C | Single-page files first, combined PDF later | Works if the gap is under `-MinAgeSecondsBeforeStandalone` (120 s). With a longer gap, it fails if any other PDF activity starts a pass during the gap: the single-page files are marked standalone and stay in the folder. |
-
-We do not yet know which order the real app uses. Check it during the test
-(see below). If it is order C with a long gap, re-install with a larger value,
-for example:
-
-```powershell
-.\Install.ps1 -MinAgeSecondsBeforeStandalone 600
-```
+| Order | What the app does |
+|---|---|
+| A | Bill files, then the combined PDF at once (seen in the real app) |
+| B | Combined PDF first, bill files later |
+| C | Bill files first, combined PDF later |
 
 ## Testing
 
@@ -107,7 +105,7 @@ Install the watcher on a test folder, then run the mock script from this folder:
 
 | Option | Default | Meaning |
 |---|---|---|
-| `-Pages` | `5` | Pages in the fake job. |
+| `-BillPages` | `1,2,1,3,1` | Number of pages in each bill. Needs at least 2 bills. |
 | `-GapSeconds` | `0` | Wait between the two groups of files (orders B and C). |
 | `-OtherFileDuringGap` | off | Writes an unrelated PDF 10 s before the end of the gap, like another print job. |
 | `-SlowWriteSeconds` | `0` | Writes the combined PDF slowly over this many seconds, like a slow download. |
@@ -124,7 +122,7 @@ The script prints where each file ended up and the log lines for the job, then
 | `-Order B -GapSeconds 20` | OK |
 | `-Order C -GapSeconds 20` | OK |
 | `-Order A -SlowWriteSeconds 10` | OK |
-| `-Order C -GapSeconds 150 -OtherFileDuringGap` | NOT OK with the default 120 s; OK after re-installing with `-MinAgeSecondsBeforeStandalone 600` |
+| `-Order C -GapSeconds 150 -OtherFileDuringGap` | OK |
 
 The mock files (`mock_<time>_*.pdf`) are left in the test folder and in
 `Removed`. Delete them when you are done, and run `.\Uninstall.ps1 -RemoveFiles`
@@ -135,9 +133,9 @@ if the test install is no longer needed.
 1. Copy the `PrintCleanup` folder to the PC.
 2. Open PowerShell as Administrator, `cd` to the folder and run `.\Install.ps1`.
 3. Ask the employee to work as normal: download from the ERP and print a job of
-   **3 or more pages**. (A 1-page job is never cleaned, so it proves nothing.)
+   **3 or more bills**. (A job with 1 bill is never cleaned, so it proves nothing.)
 4. Open `C:\ProgramData\PrintCleanup\cleanup.log`. There should be one
-   `REMOVED (duplicate of ...)` line per page.
+   `REMOVED (duplicate of ...)` line per bill.
 5. Find the save order. This lists today's PDFs in the target folder and in
    `Removed`, oldest first (moving a file on the same drive keeps its times):
 
@@ -149,18 +147,8 @@ if the test install is no longer needed.
        Format-Table -AutoSize
    ```
 
-6. List the files the tool marked as standalone today. Standalone decisions
-   are not written to the log, so this is the only place to see them:
-
-   ```powershell
-   (Get-Content 'C:\ProgramData\PrintCleanup\state.json' -Raw | ConvertFrom-Json).singlesKeep.PSObject.Properties.Name
-   ```
-
-   If pages of a multi-page job are in this list, the app uses order C with a
-   long gap. Re-install with a larger `-MinAgeSecondsBeforeStandalone`.
-7. Test a slow case: download, wait 3 to 5 minutes, then print. Repeat steps 4 to 6.
-8. If the log shows `KEEP` lines or nothing for a multi-page job, the real files
-   do not match. Keep one combined PDF and one of its single-page files for
+6. If the log shows `KEEP` lines or nothing for a job with several bills, the real
+   files do not match. Keep one combined PDF and one of its bill files for
    investigation.
 
 To undo everything, run `.\Uninstall.ps1`. Moved files stay in
@@ -171,9 +159,9 @@ To undo everything, run `.\Uninstall.ps1`. Moved files stay in
 - Event-driven: idle, it blocks on the OS file-change notification, using
   ~0 CPU, rather than polling the folder on a timer.
 - A whole print batch is debounced into a single pass.
-- Every file's result is cached by (size, last-modified time). A combined
-  PDF's pages are only read and hashed once; a confirmed standalone
-  single-page file is never re-opened again.
+- Every file's result is cached by (size, last-modified time). A
+  PDF's pages are only read and hashed once; later passes compare the saved
+  hashes without opening the file again.
 - By default only today's files are in scope, so the folder listing and
   cache stay small no matter how long the machine has been running.
 - The tracking state (`state.json`) is tagged with the date it was built.
@@ -183,7 +171,7 @@ To undo everything, run `.\Uninstall.ps1`. Moved files stay in
 ## Logs and troubleshooting
 
 - Log file: `C:\ProgramData\PrintCleanup\cleanup.log`. It records `REMOVED`,
-  `KEEP (no text ...)` and `SKIP` lines, but not standalone decisions (see step 6 above).
+  `KEEP (page with no text ...)` and `SKIP` lines.
 - Removed duplicates: `C:\ProgramData\PrintCleanup\Removed\` (not cleared automatically)
 - If the target folder doesn't exist, the watcher checks again every minute.
 - State/cache file: `C:\ProgramData\PrintCleanup\state.json`
@@ -204,10 +192,10 @@ To undo everything, run `.\Uninstall.ps1`. Moved files stay in
   text on each copy (for example, a timestamp), duplicates stop matching and
   are not cleaned up. This fails safe (nothing is wrongly removed), but
   duplicates would start to build up again. Check the log first if that happens.
-- **1-page jobs are never cleaned.** Both copies have 1 page, and the tool only
-  treats PDFs with more than 1 page as combined files.
-- **Save order C with a long gap** can leave duplicates. See [Save order](#save-order).
-- **Reprints keep both combined PDFs.** If staff print the same document twice,
-  the second set of single-page files is removed, but a combined PDF is never removed.
-- **A damaged PDF fills the log.** Each pass writes 2 `SKIP (unreadable)` lines
+- **Jobs with 1 bill are never cleaned.** Both files have the same number of
+  pages, so neither one is the larger combined file.
+- **Reprints can keep both combined PDFs.** If staff print the same job twice, both
+  combined PDFs have the same number of pages and are kept. If a later job contains
+  all pages of an earlier job and more, the earlier combined PDF is removed.
+- **A damaged PDF fills the log.** Each pass writes 1 `SKIP (unreadable)` line
   for it, for as long as it stays in the folder.

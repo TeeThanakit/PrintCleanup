@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
-Writes a fake print job (1 combined PDF + 1 PDF per page) into a folder the watcher is
-watching, then reports whether the single-page files were cleaned up.
+Writes a fake print job (1 combined PDF + 1 PDF per bill) into a folder the watcher is
+watching, then reports whether the per-bill files were cleaned up.
 
 .EXAMPLE
 .\Mock-PrintJob.ps1 -Order A
@@ -11,9 +11,10 @@ watching, then reports whether the single-page files were cleaned up.
 param(
     [string]$TargetFolder = 'C:\PrintCleanupTest',
     [string]$InstallDir   = 'C:\ProgramData\PrintCleanup',
-    # A: singles then combined, no gap. B: combined, gap, singles. C: singles, gap, combined.
+    # A: bills then combined, no gap. B: combined, gap, bills. C: bills, gap, combined.
     [ValidateSet('A', 'B', 'C')][string]$Order = 'A',
-    [ValidateRange(2, 200)][int]$Pages = 5,
+    # Number of pages in each bill.
+    [ValidateRange(1, 50)][int[]]$BillPages = @(1, 2, 1, 3, 1),
     [int]$GapSeconds = 0,
     # Writes an unrelated PDF near the end of the gap, like another staff member printing.
     [switch]$OtherFileDuringGap,
@@ -33,8 +34,15 @@ if ($Order -eq 'A' -and $GapSeconds -gt 0) { Write-Warning "Order A has no gap. 
 New-Item -ItemType Directory -Force -Path $TargetFolder | Out-Null
 
 $jobId = Get-Date -Format 'HHmmss'
-$pageTexts = 1..$Pages | ForEach-Object { "Mock job $jobId page $_ of $Pages" }
-$singleNames = 1..$Pages | ForEach-Object { "mock_${jobId}_p$_.pdf" }
+$bills = @(for ($i = 1; $i -le $BillPages.Count; $i++) {
+    $count = $BillPages[$i - 1]
+    [pscustomobject]@{
+        Name  = "mock_${jobId}_bill$i.pdf"
+        Texts = @(1..$count | ForEach-Object { "Mock job $jobId bill $i page $_ of $count" })
+    }
+})
+if ($bills.Count -lt 2) { throw "-BillPages needs at least 2 bills. With 1 bill, both files have the same pages and are kept." }
+$pageTexts = @($bills | ForEach-Object { $_.Texts })
 $combinedName = "mock_${jobId}_combined.pdf"
 
 function Say([string]$Message) { Write-Host ("{0:HH:mm:ss}  {1}" -f (Get-Date), $Message) }
@@ -68,9 +76,9 @@ function Write-MockPdf([string]$Name, [string[]]$Texts, [int]$OverSeconds = 0) {
     Say "wrote $Name"
 }
 
-function Write-Singles {
-    for ($i = 0; $i -lt $Pages; $i++) {
-        Write-MockPdf $singleNames[$i] @($pageTexts[$i])
+function Write-Bills {
+    foreach ($bill in $bills) {
+        Write-MockPdf $bill.Name $bill.Texts
         Start-Sleep -Milliseconds 100
     }
 }
@@ -88,11 +96,11 @@ function Wait-Gap {
     }
 }
 
-Say "Mock job $jobId, order $Order, $Pages pages, target $TargetFolder"
+Say "Mock job $jobId, order $Order, $($bills.Count) bills, $($pageTexts.Count) pages, target $TargetFolder"
 switch ($Order) {
-    'A' { Write-Singles; Write-MockPdf $combinedName $pageTexts $SlowWriteSeconds }
-    'B' { Write-MockPdf $combinedName $pageTexts $SlowWriteSeconds; Wait-Gap; Write-Singles }
-    'C' { Write-Singles; Wait-Gap; Write-MockPdf $combinedName $pageTexts $SlowWriteSeconds }
+    'A' { Write-Bills; Write-MockPdf $combinedName $pageTexts $SlowWriteSeconds }
+    'B' { Write-MockPdf $combinedName $pageTexts $SlowWriteSeconds; Wait-Gap; Write-Bills }
+    'C' { Write-Bills; Wait-Gap; Write-MockPdf $combinedName $pageTexts $SlowWriteSeconds }
 }
 
 Say "waiting $CheckAfterSeconds s for the watcher"
@@ -110,7 +118,7 @@ function Get-FilePlace([string]$Name) {
 }
 
 $rows = @([pscustomobject]@{ File = $combinedName; Where = (Get-FilePlace $combinedName); Expected = 'Target folder' })
-$rows += $singleNames | ForEach-Object { [pscustomobject]@{ File = $_; Where = (Get-FilePlace $_); Expected = 'Removed' } }
+$rows += $bills | ForEach-Object { [pscustomobject]@{ File = $_.Name; Where = (Get-FilePlace $_.Name); Expected = 'Removed' } }
 $rows | Format-Table -AutoSize | Out-String | Write-Host
 
 $logFile = Join-Path $InstallDir 'cleanup.log'
@@ -123,7 +131,7 @@ if (Test-Path -LiteralPath $logFile) {
 
 $notCleaned = @($rows | Where-Object { $_.Where -ne $_.Expected })
 if ($notCleaned.Count -eq 0) {
-    Write-Host "RESULT: OK. Combined PDF kept, all $Pages single-page files cleaned." -ForegroundColor Green
+    Write-Host "RESULT: OK. Combined PDF kept, all $($bills.Count) bill files cleaned." -ForegroundColor Green
     exit 0
 }
 Write-Host "RESULT: NOT OK. $($notCleaned.Count) file(s) not where expected." -ForegroundColor Red

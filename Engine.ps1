@@ -1,26 +1,35 @@
 ﻿# Core cleanup engine for the print-temp duplicate problem.
-# Combined PDFs (N pages) are kept; single-page PDFs whose content matches
-# a page inside a combined PDF are duplicates and get moved to a quarantine folder.
+# A PDF is a duplicate when all its pages are inside another PDF that has more pages.
+# Duplicates get moved to a quarantine folder.
 # Everything is cached by (size, LastWriteTimeUtc) so unchanged files are never re-read.
-
-$script:Resolver = $null
 
 function Initialize-PdfPig {
     param([Parameter(Mandatory)][string]$LibDir)
 
-    if (-not $script:Resolver) {
-        $sb = {
-            param($sender, $e)
-            $name = ($e.Name -split ',')[0]
-            $path = Join-Path $LibDir "$name.dll"
-            if (Test-Path -LiteralPath $path) { return [System.Reflection.Assembly]::LoadFrom($path) }
-            return $null
-        }.GetNewClosure()
-        $resolver = [ResolveEventHandler]$sb
-        [AppDomain]::CurrentDomain.add_AssemblyResolve($resolver)
-        $script:Resolver = $resolver
-        Add-Type -Path (Join-Path $LibDir "UglyToad.PdfPig.dll")
+    if ('PrintCleanup.LibResolver' -as [type]) { return }
+
+    # Must be compiled code: a script block here calls itself without end when PowerShell
+    # looks up an error message, which crashes the process.
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Reflection;
+namespace PrintCleanup {
+    public static class LibResolver {
+        static string dir;
+        public static void Register(string libDir) {
+            dir = libDir;
+            AppDomain.CurrentDomain.AssemblyResolve += Resolve;
+        }
+        static Assembly Resolve(object sender, ResolveEventArgs e) {
+            string path = Path.Combine(dir, new AssemblyName(e.Name).Name + ".dll");
+            return File.Exists(path) ? Assembly.LoadFrom(path) : null;
+        }
     }
+}
+'@
+    [PrintCleanup.LibResolver]::Register($LibDir)
+    Add-Type -Path (Join-Path $LibDir "UglyToad.PdfPig.dll")
 }
 
 function Get-NormalizedPageHash {
@@ -56,22 +65,20 @@ function Read-PdfPages {
 
 function Load-State {
     param([string]$StateFile)
+    $state = [pscustomobject]@{ day = $null; files = @{} }
     if (Test-Path -LiteralPath $StateFile) {
         try {
             $raw = Get-Content -LiteralPath $StateFile -Raw | ConvertFrom-Json
-            # A state file from an older version can lack some fields; add them so they can be set.
-            foreach ($name in 'day', 'multis', 'singlesKeep') {
-                if (-not ($raw.PSObject.Properties.Name -contains $name)) {
-                    $value = if ($name -eq 'day') { $null } else { @{} }
-                    $raw | Add-Member -NotePropertyName $name -NotePropertyValue $value
-                }
+            # A state file from an older version has no "files" field, so its content is ignored.
+            if ($raw.files) {
+                $raw.files.PSObject.Properties | ForEach-Object { $state.files[$_.Name] = $_.Value }
+                $state.day = $raw.day
             }
-            return $raw
         } catch {
             Write-Warning "State file unreadable, starting fresh: $($_.Exception.Message)"
         }
     }
-    return [pscustomobject]@{ day = $null; multis = @{}; singlesKeep = @{} }
+    return $state
 }
 
 function Save-State {
@@ -109,6 +116,22 @@ function Move-ToQuarantine {
     return $dest
 }
 
+function Find-Container {
+    # Returns the name of the largest PDF that has more pages and contains every page of $Name.
+    param([string]$Name, [hashtable]$Hashes)
+    $pages = $Hashes[$Name]
+    # A page without text cannot be compared, so the file must be kept.
+    if (@($pages | Where-Object { -not $_ }).Count -gt 0) { return $null }
+    $best = $null
+    foreach ($other in $Hashes.Keys) {
+        $otherPages = $Hashes[$other]
+        if ($otherPages.Count -le $pages.Count) { continue }
+        if ($best -and $otherPages.Count -le $Hashes[$best].Count) { continue }
+        if (@($pages | Where-Object { $otherPages -notcontains $_ }).Count -eq 0) { $best = $other }
+    }
+    return $best
+}
+
 function Invoke-PrintTempCleanup {
     param(
         [Parameter(Mandatory)][string]$TargetFolder,
@@ -117,29 +140,18 @@ function Invoke-PrintTempCleanup {
         [Parameter(Mandatory)][string]$StateFile,
         [Parameter(Mandatory)][string]$LogFile,
         [int]$MaxAgeDays = 2,
-        [switch]$AllDays,
-        [int]$MinAgeSecondsBeforeStandalone = 120
+        [switch]$AllDays
     )
 
     Initialize-PdfPig -LibDir $LibDir
     $state = Load-State -StateFile $StateFile
-    if (-not ($state.multis -is [hashtable])) {
-        $multis = @{}; $state.multis.PSObject.Properties | ForEach-Object { $multis[$_.Name] = $_.Value }
-        $state.multis = $multis
-    }
-    if (-not ($state.singlesKeep -is [hashtable])) {
-        $keep = @{}; $state.singlesKeep.PSObject.Properties | ForEach-Object { $keep[$_.Name] = $_.Value }
-        $state.singlesKeep = $keep
-    }
-
     if (-not $AllDays) {
         $today = (Get-Date).ToString('yyyy-MM-dd')
         if ($state.day -ne $today) {
             if ($state.day) {
                 Write-CleanupLog -LogFile $LogFile -Message "New day ($today), wiping tracked-file state from $($state.day)."
             }
-            $state.multis = @{}
-            $state.singlesKeep = @{}
+            $state.files = @{}
             $state.day = $today
         }
     }
@@ -152,89 +164,43 @@ function Invoke-PrintTempCleanup {
     foreach ($f in $files) { $present[$f.Name] = $true }
 
     # Prune state entries for files that no longer exist, so the state file and hash table stay small.
-    foreach ($key in @($state.multis.Keys)) { if (-not $present.ContainsKey($key)) { $state.multis.Remove($key) } }
-    foreach ($key in @($state.singlesKeep.Keys)) { if (-not $present.ContainsKey($key)) { $state.singlesKeep.Remove($key) } }
+    foreach ($key in @($state.files.Keys)) { if (-not $present.ContainsKey($key)) { $state.files.Remove($key) } }
 
-    # Build the hash lookup table from cached + freshly-parsed combined files.
-    $hashLookup = @{}
-
+    $hashes = @{}
     foreach ($f in $files) {
-        $cached = $state.multis[$f.Name]
         $sig = "$($f.Length)|$($f.LastWriteTimeUtc.Ticks)"
-        $isCachedMulti = $cached -and $cached.sig -eq $sig
-        if ($isCachedMulti) {
-            foreach ($h in $cached.hashes) { if ($h) { $hashLookup[$h] = $f.Name } }
-        }
-    }
-
-    # Discover NEW or CHANGED multi-page files first, so same-pass singles can match them.
-    foreach ($f in $files) {
-        $cachedSingle = $state.singlesKeep[$f.Name]
-        $cachedMulti = $state.multis[$f.Name]
-        $sig = "$($f.Length)|$($f.LastWriteTimeUtc.Ticks)"
-        $alreadyKnownSingle = $cachedSingle -and $cachedSingle.sig -eq $sig
-        $alreadyKnownMulti = $cachedMulti -and $cachedMulti.sig -eq $sig
-        if ($alreadyKnownSingle -or $alreadyKnownMulti) { continue }
-        if (-not (Test-FileReady -Path $f.FullName)) { continue }
-
-        try {
-            $info = Read-PdfPages -Path $f.FullName
-        } catch {
-            Write-CleanupLog -LogFile $LogFile -Message "SKIP (unreadable): $($f.Name) - $($_.Exception.Message)"
-            continue
-        }
-
-        if ($info.Count -gt 1) {
-            $state.multis[$f.Name] = @{ sig = $sig; hashes = $info.Hashes }
-            foreach ($h in $info.Hashes) { if ($h) { $hashLookup[$h] = $f.Name } }
-        }
-    }
-
-    # Now resolve single-page files.
-    $deleted = 0
-    foreach ($f in $files) {
-        if ($f.Name -in @($state.multis.Keys)) { continue }
-        $cachedSingle = $state.singlesKeep[$f.Name]
-        $sig = "$($f.Length)|$($f.LastWriteTimeUtc.Ticks)"
-        if ($cachedSingle -and $cachedSingle.sig -eq $sig) { continue }
-        if (-not (Test-FileReady -Path $f.FullName)) { continue }
-
-        try {
-            $info = Read-PdfPages -Path $f.FullName
-        } catch {
-            Write-CleanupLog -LogFile $LogFile -Message "SKIP (unreadable): $($f.Name) - $($_.Exception.Message)"
-            continue
-        }
-
-        if ($info.Count -gt 1) {
-            # Discovered to be multi-page after all (shouldn't normally hit this branch here).
-            $state.multis[$f.Name] = @{ sig = $sig; hashes = $info.Hashes }
-            foreach ($h in $info.Hashes) { if ($h) { $hashLookup[$h] = $f.Name } }
-            continue
-        }
-
-        $hash = $info.Hashes[0]
-        if (-not $hash) {
-            Write-CleanupLog -LogFile $LogFile -Message "KEEP (no text, cannot compare): $($f.Name)"
-            $state.singlesKeep[$f.Name] = @{ sig = $sig }
-            continue
-        }
-        if ($hashLookup.ContainsKey($hash)) {
+        $cached = $state.files[$f.Name]
+        if (-not $cached -or $cached.sig -ne $sig) {
+            if (-not (Test-FileReady -Path $f.FullName)) { continue }
             try {
-                $dest = Move-ToQuarantine -File $f -QuarantineDir $QuarantineDir
+                $info = Read-PdfPages -Path $f.FullName
             } catch {
-                Write-CleanupLog -LogFile $LogFile -Message "SKIP (move failed): $($f.Name) - $($_.Exception.Message)"
+                Write-CleanupLog -LogFile $LogFile -Message "SKIP (unreadable): $($f.Name) - $($_.Exception.Message)"
                 continue
             }
-            Write-CleanupLog -LogFile $LogFile -Message "REMOVED (duplicate of $($hashLookup[$hash])): $($f.Name) -> $dest"
-            $deleted++
-        } else {
-            $ageSeconds = (New-TimeSpan -Start $f.LastWriteTime -End (Get-Date)).TotalSeconds
-            if ($ageSeconds -ge $MinAgeSecondsBeforeStandalone) {
-                $state.singlesKeep[$f.Name] = @{ sig = $sig }
+            $cached = @{ sig = $sig; hashes = @($info.Hashes) }
+            $state.files[$f.Name] = $cached
+            if (@($cached.hashes | Where-Object { -not $_ }).Count -gt 0) {
+                Write-CleanupLog -LogFile $LogFile -Message "KEEP (page with no text, cannot compare): $($f.Name)"
             }
-            # else: too young, its combined sibling may not exist yet - leave unresolved, retry next pass.
         }
+        $hashes[$f.Name] = @($cached.hashes)
+    }
+
+    $deleted = 0
+    foreach ($f in $files) {
+        if (-not $hashes.ContainsKey($f.Name)) { continue }
+        $container = Find-Container -Name $f.Name -Hashes $hashes
+        if (-not $container) { continue }
+        if (-not (Test-FileReady -Path $f.FullName)) { continue }
+        try {
+            $dest = Move-ToQuarantine -File $f -QuarantineDir $QuarantineDir
+        } catch {
+            Write-CleanupLog -LogFile $LogFile -Message "SKIP (move failed): $($f.Name) - $($_.Exception.Message)"
+            continue
+        }
+        Write-CleanupLog -LogFile $LogFile -Message "REMOVED (duplicate of $container): $($f.Name) -> $dest"
+        $deleted++
     }
 
     Save-State -State $state -StateFile $StateFile
