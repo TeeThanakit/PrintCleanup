@@ -26,20 +26,21 @@ To get a file back, copy it from there.
 
 ## Install (one-time, per PC)
 
-If you downloaded the folder or received it as an archive, Windows can block the
-PDF library. Run this first in the `PrintCleanup` folder:
-
-```powershell
-Get-ChildItem -Recurse -File | Unblock-File
-```
-
 Copy this whole `PrintCleanup` folder to the machine, open PowerShell **as
 Administrator**, then:
 
 ```powershell
 cd path\to\PrintCleanup
+Set-ExecutionPolicy -Scope Process Bypass -Force
+Get-ChildItem -Recurse -File | Unblock-File
 .\Install.ps1
 ```
+
+- `Set-ExecutionPolicy` allows the scripts to run, in this PowerShell window only.
+- `Unblock-File` removes the Windows block on downloaded files. Without it, the PDF
+  library may not load and nothing is cleaned up.
+
+If an older version is already installed, run `.\Uninstall.ps1` before `.\Install.ps1`.
 
 This copies the files to `C:\ProgramData\PrintCleanup` and registers a
 Scheduled Task (`PrintTempCleanupWatcher`) that:
@@ -131,7 +132,7 @@ if the test install is no longer needed.
 ### On the employee's computer
 
 1. Copy the `PrintCleanup` folder to the PC.
-2. Open PowerShell as Administrator, `cd` to the folder and run `.\Install.ps1`.
+2. Follow the [Install](#install-one-time-per-pc) steps.
 3. Ask the employee to work as normal: download from the ERP and print a job of
    **3 or more bills**. (A job with 1 bill is never cleaned, so it proves nothing.)
 4. Open `C:\ProgramData\PrintCleanup\cleanup.log`. There should be one
